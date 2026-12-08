@@ -91,6 +91,12 @@ let finishing ?failure request write =
     Request.finish request (`Failed exn);
     raise exn
 
+let respond_with finishing response =
+  match response with
+  | `Response respond -> `Response (fun w -> finishing (fun () -> respond w))
+  | `Expert (response, write) ->
+    `Expert (response, fun ic oc -> finishing (fun () -> write ic oc))
+
 let make :
    ?conn_closed:(Cohttp_eio.Server.conn -> unit)
   -> Handler.t
@@ -106,16 +112,9 @@ let make :
         ( Response.plain ~status:`Internal_server_error "Internal Server Error"
         , Some exn )
     in
-    let finishing write = finishing ?failure request write in
-    let respond_with = function
-      | `Response respond ->
-        `Response (fun w -> finishing (fun () -> respond w))
-      | `Expert (response, write) ->
-        `Expert (response, fun ic oc -> finishing (fun () -> write ic oc))
-    in
     let body = Response.body response in
     let is_head = Request.meth request = `HEAD in
-    respond_with
+    respond_with (finishing ?failure request)
     @@
     match body with
     | `Empty -> respond_string ~request ~response ~body:""
