@@ -247,17 +247,44 @@ module Urlencoded = struct
         (String.sub target ~pos:(i + 1) ~len:(String.length target - i - 1))
     | None -> []
 
-  (* Normalize by grouping duplicate keys into a single entry with all values *)
-  let normalize params =
-    let tbl = Hashtbl.create 16 in
+  (* Merge duplicate keys into one entry each, in first-seen order, with the
+     values in order. A form body can repeat a key many thousands of times, so
+     past a handful of pairs this uses a table: scanning a list per pair, as
+     small forms do, would be quadratic. Both give the same result. *)
+  let small_form = 16
+
+  let group_small params =
+    let rec add key values = function
+      | [] -> [ key, values ]
+      | (k, existing) :: rest when String.equal k key ->
+        (k, existing @ values) :: rest
+      | param :: rest -> param :: add key values rest
+    in
+    List.fold_left (fun acc (k, vs) -> add k vs acc) [] params
+
+  let group_large params =
+    let index = Hashtbl.create 64 in
+    let groups = Dynarray.create () in
     List.iter
       (fun (key, values) ->
-         match Hashtbl.find_opt tbl key with
-         | None -> Hashtbl.add tbl key values
-         | Some existing -> Hashtbl.replace tbl key (existing @ values))
+         match Hashtbl.find_opt index key with
+         | Some i ->
+           let k, rev = Dynarray.get groups i in
+           Dynarray.set groups i (k, List.rev_append values rev)
+         | None ->
+           Hashtbl.add index key (Dynarray.length groups);
+           Dynarray.add_last groups (key, List.rev values))
       params;
-    Hashtbl.fold (fun k v acc -> (k, v) :: acc) tbl []
-    |> List.sort (fun (k1, _) (k2, _) -> String.compare k1 k2)
+    Dynarray.fold_right (fun (k, rev) acc -> (k, List.rev rev) :: acc) groups []
+
+  let group params =
+    if List.compare_length_with params small_form <= 0
+    then group_small params
+    else group_large params
+
+  (* Normalize by grouping duplicate keys into a single entry with all values *)
+  let normalize params =
+    group params |> List.sort (fun (k1, _) (k2, _) -> String.compare k1 k2)
 
   (* Get the first value for a key, returns None if key doesn't exist *)
   let get key params =
@@ -275,19 +302,14 @@ module Urlencoded = struct
 
   type node =
     | Object of (string, node) Hashtbl.t
-    | Array of node list ref
+    | Array of node Dynarray.t
     | Value of string list
+    | Hole (* an array slot skipped by a sparse index; a later index fills it *)
 
   let has_nested_key params =
     List.exists (fun (key, _) -> String.contains key '[') params
 
   let flat_to_json params =
-    let rec add key values = function
-      | [] -> [ key, values ]
-      | (k, existing) :: rest when String.equal k key ->
-        (k, existing @ values) :: rest
-      | param :: rest -> param :: add key values rest
-    in
     let field (key, values) =
       ( Jsont.Json.name key
       , match values with
@@ -295,13 +317,35 @@ module Urlencoded = struct
         | [ v ] -> Jsont.Json.string v
         | vs -> Jsont.Json.list (List.map Jsont.Json.string vs) )
     in
-    Jsont.Json.object'
-      (List.map
-         field
-         (List.fold_left (fun acc (k, vs) -> add k vs acc) [] params))
+    Jsont.Json.object' (List.map field (group params))
 
+  (* An array index is decimal digits only, at most 9 of them so it cannot
+     overflow. [int_of_string] would also accept "-1", "0x10" and "1_0". *)
+  let parse_index s =
+    let n = String.length s in
+    let rec go i acc =
+      if i = n
+      then Some acc
+      else
+        match String.unsafe_get s i with
+        | '0' .. '9' as c -> go (i + 1) ((acc * 10) + Char.code c - 48)
+        | _ -> None
+    in
+    if n = 0 || n > 9 then None else go 0 0
+
+  (* How many slots an index may skip past the end of an array, on top of one
+     per distinct key in the form; the skipped slots become [null]. Without a
+     bound, [a[99999999]=1] makes a ten-byte request build a hundred million
+     slots. Scaling with the key count keeps arrays linear in the request while
+     still accepting indices in any order: a form can only fill as many slots as
+     it has keys, so [a[24]..a[0]] sent in reverse is kept whole. *)
+  let max_index_gap = 20
+
+  (* Pairs are inserted in request order, so [items[2]] fills the slot that
+     [items[10]] padded instead of being sorted after it. *)
   let nested_to_json params =
-    let params = normalize params in
+    let params = group params in
+    let max_gap = max_index_gap + List.length params in
     let parse_key key =
       match String.split_on_char ~sep:'[' key with
       | [] -> []
@@ -313,14 +357,24 @@ module Urlencoded = struct
         in
         base :: List.map sanitize_part rest
     in
-    let is_numeric s =
-      try
-        let _ = int_of_string s in
-        true
-      with
-      | Failure _ -> false
+    (* The container for the path after a key: [items[]] and [items[0]] are
+       arrays, anything else an object. *)
+    let container_for = function
+      | "" :: _ -> Array (Dynarray.create ())
+      | x :: _ when Option.is_some (parse_index x) -> Array (Dynarray.create ())
+      | _ -> Object (Hashtbl.create 4)
     in
     let root = Object (Hashtbl.create 16) in
+    (* An element created at an index only becomes an array for [[]]:
+       [b[0][0]=1] gives [[{"0": "1"}]], as it always has. *)
+    let element_for values = function
+      | [] -> Value values
+      | "" :: _ -> Array (Dynarray.create ())
+      | _ -> Object (Hashtbl.create 4)
+    in
+    (* Conflicting paths, such as [user[name]] after [user], invalid indices
+       such as [a[x]] or [a[-1]] after [a[0]], and indices more than [max_gap]
+       past the end of an array are ignored. *)
     let rec insert node path values =
       match node, path with
       | _, [] -> ()
@@ -333,13 +387,7 @@ module Urlencoded = struct
           match Hashtbl.find_opt h key with
           | Some n -> n
           | None ->
-            let new_node =
-              match rest with
-              | "" :: _ -> Array (ref []) (* items[] *)
-              | x :: _ when is_numeric x -> Array (ref []) (* items[0] *)
-              | _ -> Object (Hashtbl.create 4)
-              (* items[foo] *)
-            in
+            let new_node = container_for rest in
             Hashtbl.add h key new_node;
             new_node
         in
@@ -349,58 +397,40 @@ module Urlencoded = struct
         | [] ->
           (* Simple array of values: tags[]=foo&tags[]=bar Add each value as a
              separate element to the array. *)
-          List.iter (fun v -> l := !l @ [ Value [ v ] ]) values
+          List.iter (fun v -> Dynarray.add_last l (Value [ v ])) values
         | _ ->
           (* Array of objects: items[][id]=1&items[][name]=foo Create a new
              object and recurse into it. *)
           let new_obj = Object (Hashtbl.create 4) in
-          l := !l @ [ new_obj ];
+          Dynarray.add_last l new_obj;
           insert new_obj rest values)
       | Array l, key :: rest ->
-        (* This handles `items[0][id]`. It treats the array as an object where
-           keys are integer strings. *)
-        let idx = int_of_string key in
-        let rec get_or_create_at_idx i current_list =
-          match current_list with
-          | [] when i = 0 ->
-            let new_node =
-              match rest with
-              | [] -> Value values
-              | "" :: _ -> Array (ref [])
-              | _ -> Object (Hashtbl.create 4)
-            in
-            l := !l @ [ new_node ];
-            new_node
-          | x :: _ when i = 0 -> x
-          | _ :: xs -> get_or_create_at_idx (i - 1) xs
-          | [] ->
-            (* This case handles sparse arrays, e.g. items[2] when items[0] and
-               items[1] don't exist. We pad with `Value []` which will become
-               `null`. *)
-            let rec pad_and_create n =
-              if n < 0
-              then failwith "Invalid array index"
-              else if n = 0
-              then (
-                let new_node =
-                  match rest with
-                  | [] -> Value values
-                  | _ -> Object (Hashtbl.create 4)
-                in
-                l := !l @ [ Value [] (* padding *); new_node ];
-                new_node)
-              else (
-                l := !l @ [ Value [] ];
-                pad_and_create (n - 1))
-            in
-            pad_and_create (idx - List.length !l)
-        in
-        let node_at_idx = get_or_create_at_idx idx !l in
-        insert node_at_idx rest values
-      (* Any other combination is a conflict/error. *)
-      | Value _, _ :: _ ->
-        (* e.g., trying to insert into `user[name]` when `user` is already a value. *)
-        (* For now, we silently ignore, though an exception could be raised. *)
+        (* items[0][id]: the array is indexed like an object with integer
+           keys. *)
+        (match parse_index key with
+        | None -> ()
+        | Some idx ->
+          let len = Dynarray.length l in
+          if idx < len
+          then
+            match Dynarray.get l idx with
+            | Hole ->
+              let new_node = element_for values rest in
+              Dynarray.set l idx new_node;
+              insert new_node rest values
+            | existing -> insert existing rest values
+          else if idx - len <= max_gap
+          then begin
+            for _ = len to idx - 1 do
+              Dynarray.add_last l Hole
+            done;
+            let new_node = element_for values rest in
+            Dynarray.add_last l new_node;
+            insert new_node rest values
+          end)
+      | (Value _ | Hole), _ :: _ ->
+        (* e.g., trying to insert into `user[name]` when `user` is already a
+           value. *)
         ()
     in
     List.iter (fun (key, values) -> insert root (parse_key key) values) params;
@@ -410,8 +440,8 @@ module Urlencoded = struct
           (Hashtbl.to_seq h
           |> List.of_seq
           |> List.map (fun (k, v) -> Jsont.Json.name k, as_json v))
-      | Array l -> Jsont.Json.list (List.map as_json !l)
-      | Value [] -> Jsont.Json.null ()
+      | Array l -> Jsont.Json.list (Dynarray.to_list (Dynarray.map as_json l))
+      | Value [] | Hole -> Jsont.Json.null ()
       | Value [ v ] -> Jsont.Json.string v
       | Value vs -> Jsont.Json.list (List.map Jsont.Json.string vs)
     in
