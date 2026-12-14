@@ -474,11 +474,146 @@ let test_urlencoded_to_json () =
   check "nested keys" "user[name]=x" {|{"user":{"name":"x"}}|};
   check "array keys" "tags[]=x&tags[]=y" {|{"tags":["x","y"]}|}
 
+let check_json name input expected =
+  let json = Form.Urlencoded.(to_json (of_string input)) in
+  Alcotest.(check string)
+    name
+    expected
+    (Jsont_bytesrw.encode_string Jsont.json json |> Result.get_ok)
+
+let test_urlencoded_indices () =
+  check_json "index" "a[0]=x&a[1]=y" {|{"a":["x","y"]}|};
+  check_json "sparse index pads with null" "a[1]=x" {|{"a":[null,"x"]}|};
+  check_json "nested sparse index" "c[2][1]=x" {|{"c":[null,null,{"1":"x"}]}|};
+  check_json
+    "element below an index is an object"
+    "b[0][0]=1"
+    {|{"b":[{"0":"1"}]}|};
+  check_json
+    "largest allowed gap: 20, plus one per key"
+    "a[21]=x"
+    ({|{"a":[|}
+    ^ String.concat "," (List.init 21 (fun _ -> "null"))
+    ^ {|,"x"]}|});
+  check_json
+    "gap beyond the limit is ignored"
+    "a[23]=x&b=1"
+    {|{"a":[],"b":"1"}|};
+  check_json
+    "indices in reverse order are all kept"
+    (String.concat
+       "&"
+       (List.init 25 (fun i -> Printf.sprintf "a[%d]=%d" (24 - i) (24 - i))))
+    ({|{"a":[|}
+    ^ String.concat "," (List.init 25 (Printf.sprintf {|"%d"|}))
+    ^ "]}");
+  check_json "huge index is ignored" "a[99999999]=1" {|{"a":[]}|};
+  check_json "non-numeric index after an index" "a[0]=1&a[x]=2" {|{"a":["1"]}|};
+  check_json "negative index is an object key" "a[-1]=1" {|{"a":{"-1":"1"}}|};
+  check_json "hex is not an index" "a[0x1]=1" {|{"a":{"0x1":"1"}}|};
+  check_json
+    "a later index fills a padded slot"
+    "a[2]=c&a[0]=a&a[1][k]=b"
+    {|{"a":["a",{"k":"b"},"c"]}|};
+  check_json
+    "more than ten indexed rows"
+    (String.concat
+       "&"
+       (List.init 12 (fun i -> Printf.sprintf "r[%d][n]=%d" i i)))
+    ({|{"r":[|}
+    ^ String.concat "," (List.init 12 (Printf.sprintf {|{"n":"%d"}|}))
+    ^ "]}");
+  check_json
+    "appended elements keep request order"
+    "a[][y]=1&a[][x]=2"
+    {|{"a":[{"y":"1"},{"x":"2"}]}|}
+
+(* Small forms are grouped with a list, large ones with a table; both must
+   agree, around the switch-over too. *)
+let test_urlencoded_grouping_sizes () =
+  let rng = Random.State.make [| 3 |] in
+  for n = 0 to 40 do
+    for _ = 1 to 50 do
+      let params =
+        List.init n (fun _ ->
+          ( Printf.sprintf "k%d" (Random.State.int rng 6)
+          , List.init (Random.State.int rng 3) (Printf.sprintf "v%d") ))
+      in
+      let expected =
+        (* reference: first-seen key order, values concatenated in order *)
+        List.fold_left
+          (fun acc (k, _) ->
+             if List.mem_assoc k acc then acc else acc @ [ k, [] ])
+          []
+          params
+        |> List.map (fun (k, _) ->
+          ( k
+          , List.concat_map
+              (fun (k', vs) -> if String.equal k k' then vs else [])
+              params ))
+      in
+      let sorted =
+        List.sort (fun (a, _) (b, _) -> String.compare a b) expected
+      in
+      Alcotest.(check (list (pair string (list string))))
+        (Printf.sprintf "normalize, %d pairs" n)
+        sorted
+        (Form.Urlencoded.normalize params)
+    done
+  done
+
+(* Every path is linear: these took seconds each when duplicates and array
+   elements were appended with [@]. *)
+let test_urlencoded_large_forms () =
+  let n = 50_000 in
+  let form f = String.concat "&" (List.init n f) in
+  let length_of name json =
+    match json with
+    | Jsont.Object (members, _) ->
+      (match
+         List.find_map
+           (fun ((k, _), v) -> if String.equal k name then Some v else None)
+           members
+       with
+      | Some (Jsont.Array (items, _)) -> List.length items
+      | _ -> -1)
+    | _ -> -1
+  in
+  let to_json s = Form.Urlencoded.(to_json (of_string s)) in
+  Alcotest.(check int)
+    "appended"
+    n
+    (length_of "tags" (to_json (form (fun _ -> "tags[]=x"))));
+  Alcotest.(check int)
+    "indexed"
+    n
+    (length_of "items" (to_json (form (Printf.sprintf "items[%d][a]=x"))));
+  Alcotest.(check int)
+    "flat duplicates"
+    n
+    (length_of "a" (to_json (form (fun _ -> "a=x"))));
+  Alcotest.(check int)
+    "duplicates beside a nested key"
+    n
+    (length_of "a" (to_json (form (fun _ -> "a=x") ^ "&b[c]=y")));
+  Alcotest.(check int)
+    "normalize"
+    1
+    (List.length
+       (Form.Urlencoded.normalize (List.init n (fun _ -> "a", [ "x" ]))))
+
 let tests =
   List.map
     (fun (name, cases) -> Format.asprintf "Form: %s" name, cases)
     [ ( "to_json tests"
-      , [ Alcotest.test_case "to_json" `Quick test_urlencoded_to_json ] )
+      , [ Alcotest.test_case "to_json" `Quick test_urlencoded_to_json
+        ; Alcotest.test_case "array indices" `Quick test_urlencoded_indices
+        ; Alcotest.test_case "large forms" `Quick test_urlencoded_large_forms
+        ; Alcotest.test_case
+            "grouping sizes"
+            `Quick
+            test_urlencoded_grouping_sizes
+        ] )
     ; ( "of_string tests"
       , [ Alcotest.test_case "Empty string" `Quick test_of_string_empty
         ; Alcotest.test_case
